@@ -65,10 +65,10 @@ try {
   $s = Invoke-LT @('status', '-Name', 'killed')
   Check 'killed job -> died, code 3' ($s.code -eq 3 -and $s.out -match 'died') $s.out
 
-  # 5. 'exit' without /b ends cmd before done.txt: must read as died, not done.
+  # 5. Plain 'exit' (without /b) ends only the command's own cmd: done exit=5.
   Invoke-LT @('start', '-Name', 'hardexit', '-Command', 'exit 5') | Out-Null
   $w = Wait-LT 'hardexit'
-  Check "'exit 5' without /b -> died" ($w.code -eq 3 -and $w.out -match 'died') $w.out
+  Check "'exit 5' without /b -> done exit=5" ($w.code -eq 1 -and $w.out -match 'done exit=5') $w.out
 
   # 6. PID reuse: a live process with the recorded PID but another start time.
   $dir = Join-Path $Root 'reused'
@@ -98,7 +98,7 @@ try {
   $r = Invoke-LT @('start', '-Name', 'ok', '-Command', 'echo second run', '-Replace')
   Check '-Replace starts a new job' ($r.code -eq 0 -and $r.out -match 'moved to') $r.out
   Wait-LT 'ok' | Out-Null
-  $aside = @(Get-ChildItem -LiteralPath $Root -Directory | Where-Object { $_.Name -like 'ok.*' })
+  $aside = @(Get-ChildItem -LiteralPath $Root -Directory | Where-Object { $_.Name -like 'ok~*' })
   Check '-Replace keeps the old folder' ($aside.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $aside[0].FullName 'output.log')))
   Check 'old log untouched' ($aside.Count -eq 1 -and ([IO.File]::ReadAllText((Join-Path $aside[0].FullName 'output.log')) -match 'hello from the job'))
   Check 'new log has the new output' ((Read-Log 'ok') -match 'second run')
@@ -156,6 +156,78 @@ try {
   Check 'job runs on after its launcher is killed' ($s.code -eq 4) $s.out
   $w = Wait-LT 'orphan'
   Check 'and finishes with done exit=0' ($w.code -eq 0) $w.out
+
+  # 16. The command cannot fake the result through the wrapper.
+  Invoke-LT @('start', '-Name', 'fakerc', '-Command', "set ERRORLEVEL=0`r`nexit /b 5") | Out-Null
+  $w = Wait-LT 'fakerc'
+  Check 'set ERRORLEVEL=0 in the command does not hide exit 5' ($w.code -eq 1 -and $w.out -match 'exit=5') $w.out
+  Invoke-LT @('start', '-Name', 'fakegoto', '-Command', "cmd /c exit 9`r`ngoto :lt_finish") | Out-Null
+  $w = Wait-LT 'fakegoto'
+  Check 'goto to a wrapper label does not turn a failure into success' ($w.code -ne 0) $w.out
+  $stray = Join-Path $Root 'stray'
+  New-Item -ItemType Directory -Path $stray | Out-Null
+  Invoke-LT @('start', '-Name', 'fakedir', '-Command', "set LT_DIR=$stray\`r`nset dp0=x`r`necho fine") | Out-Null
+  $w = Wait-LT 'fakedir'
+  Check 'command variables cannot move done.txt' ($w.code -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $stray 'done.txt'))) $w.out
+  Invoke-LT @('start', '-Name', 'forged', '-Command', ">""%~dp0done.txt"" echo exit=0`r`nping -n 6 127.0.0.1 >nul`r`nexit /b 8") | Out-Null
+  Start-Sleep -Seconds 2
+  $s = Invoke-LT @('status', '-Name', 'forged')
+  Check 'a done.txt forged by the running command -> still running' ($s.code -eq 4) $s.out
+  $w = Wait-LT 'forged'
+  Check 'and then the real result, exit=8' ($w.code -eq 1 -and $w.out -match 'exit=8') $w.out
+
+  # 17. A child ending with STATUS_CONTROL_C_EXIT must not hang on "Terminate batch job (Y/N)?".
+  Invoke-LT @('start', '-Name', 'ctrlc', '-Command', 'cmd /c exit -1073741510') | Out-Null
+  $w = Invoke-LT @('wait', '-Name', 'ctrlc', '-PollSeconds', '1', '-TimeoutMinutes', '1')
+  Check 'Ctrl+C exit code -> done, not running forever' ($w.code -eq 1 -and $w.out -match 'done') $w.out
+  if ($w.code -eq 4) { $j = Get-Content -Raw (Join-Path $Root 'ctrlc\job.json') | ConvertFrom-Json; & taskkill.exe /PID $j.pid /T /F | Out-Null }
+
+  # 18. Names Windows treats specially are refused.
+  foreach ($bad in @('con', 'NUL', 'com1.txt', 'Lpt9', 'aux.log', 'job.', "job`n")) {
+    $r = Invoke-LT @('start', '-Name', $bad, '-Command', 'echo x')
+    Check "name '$($bad -replace "`n", '\n')' is refused with code 2" ($r.code -eq 2) $r.out
+  }
+
+  # 19. Concurrent starts of one name with -Replace: no lost or split jobs.
+  Invoke-LT @('start', '-Name', 'race', '-Command', 'echo first') | Out-Null
+  Wait-LT 'race' | Out-Null
+  $procs = @()
+  foreach ($i in 1..4) {
+    $procs += Start-Process -FilePath $Shell -PassThru -WindowStyle Hidden -ArgumentList @(
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$Script`"", 'start', '-Name', 'race', '-Replace',
+      '-Root', "`"$Root`"", '-Command', "`"echo run$i & ping -n 3 127.0.0.1 >nul`"")
+    $null = $procs[-1].Handle   # without this, ExitCode stays empty
+  }
+  foreach ($p in $procs) { $p.WaitForExit() }
+  $started = @($procs | Where-Object { $_.ExitCode -eq 0 }).Count
+  $refused = @($procs | Where-Object { $_.ExitCode -eq 2 }).Count
+  Check 'concurrent -Replace: every launcher says 0 or 2' (($started + $refused) -eq 4) "started $started refused $refused"
+  Wait-LT 'race' | Out-Null
+  $folders = @(Get-ChildItem -LiteralPath $Root -Directory | Where-Object { $_.Name -like 'race~*' })
+  $complete = @($folders | Where-Object { (Test-Path -LiteralPath (Join-Path $_.FullName 'done.txt')) -and (Test-Path -LiteralPath (Join-Path $_.FullName 'job.json')) }).Count
+  Check 'every folder moved aside is a complete job' ($folders.Count -eq $complete -and $folders.Count -eq $started) "aside $($folders.Count), complete $complete, started $started"
+  $s = Invoke-LT @('status', '-Name', 'race')
+  Check 'the current job is done' ($s.code -eq 0) $s.out
+
+  # 20. Running job with no PID in job.json: found by its run.cmd, not replaceable.
+  Invoke-LT @('start', '-Name', 'lostpid', '-Command', 'ping -n 20 127.0.0.1 >nul') | Out-Null
+  $jf = Join-Path $Root 'lostpid\job.json'
+  $j = Get-Content -Raw $jf | ConvertFrom-Json
+  $realPid = $j.pid
+  $j.pid = $null
+  [IO.File]::WriteAllText($jf, ($j | ConvertTo-Json))
+  $s = Invoke-LT @('status', '-Name', 'lostpid')
+  Check 'no pid recorded but wrapper alive -> running' ($s.code -eq 4) $s.out
+  $r = Invoke-LT @('start', '-Name', 'lostpid', '-Replace', '-Command', 'echo x')
+  Check 'and -Replace refuses it' ($r.code -eq 2) $r.out
+  Check 'folder left whole' ((Test-Path -LiteralPath $jf) -and -not @(Get-ChildItem -LiteralPath $Root -Directory | Where-Object { $_.Name -like 'lostpid~*' }).Count)
+  & taskkill.exe /PID $realPid /T /F | Out-Null
+
+  # 21. A relative -Root is relative to the PowerShell location.
+  $here = Join-Path $Root 'reldir'
+  New-Item -ItemType Directory -Path $here | Out-Null
+  $out = & $Shell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location -LiteralPath '$here'; & '$Script' start -Name rel -Root 'sub' -Command 'echo x'; exit `$LASTEXITCODE"
+  Check 'relative -Root follows Set-Location' ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath (Join-Path $here 'sub\rel\run.cmd'))) ($out -join ' ')
 }
 finally {
   Write-Output ''

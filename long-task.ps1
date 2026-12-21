@@ -27,13 +27,12 @@
   .\long-task.ps1 start -Name archive -Command 'robocopy C:\data D:\backup /E'
   .\long-task.ps1 wait -Name archive
 #>
-[CmdletBinding()]
+# No [CmdletBinding()] and no validation attributes on purpose: a binding
+# error would end the script with exit 1, which here means "the job failed".
+# Every argument is checked below and a bad one exits 2.
 param(
-  [Parameter(Mandatory = $true, Position = 0)]
-  [ValidateSet('start', 'status', 'wait')]
   [string]$Action,
 
-  [Parameter(Mandatory = $true)]
   [string]$Name,
 
   # start: the command, in cmd syntax. Several lines are allowed.
@@ -52,10 +51,8 @@ param(
   [switch]$Replace,
 
   # wait: seconds between checks, and an optional limit in minutes (0 = none).
-  [ValidateRange(1, 3600)]
-  [int]$PollSeconds = 30,
-  [ValidateRange(0, 100000)]
-  [int]$TimeoutMinutes = 0,
+  [string]$PollSeconds = '30',
+  [string]$TimeoutMinutes = '0',
 
   # status / wait: print the state as one JSON line instead of text.
   [switch]$Json
@@ -68,6 +65,15 @@ function Fail([string]$Message) {
   [Console]::Error.WriteLine("long-task: $Message")
   exit 2
 }
+
+if ($args.Count -gt 0) { Fail "unknown argument(s): $($args -join ' ')" }
+if ($Action -notin @('start', 'status', 'wait')) { Fail "the first argument must be start, status or wait" }
+if (-not $Name) { Fail "-Name is required" }
+$n = 0
+if (-not [int]::TryParse($PollSeconds, [ref]$n) -or $n -lt 1 -or $n -gt 3600) { Fail "-PollSeconds must be a whole number from 1 to 3600" }
+$PollSeconds = $n
+if (-not [int]::TryParse($TimeoutMinutes, [ref]$n) -or $n -lt 0 -or $n -gt 100000) { Fail "-TimeoutMinutes must be a whole number from 0 to 100000" }
+$TimeoutMinutes = $n
 
 # Letters, digits, dot, dash, underscore; no leading or trailing dot (Windows
 # drops a trailing dot, so 'job.' would be the folder of 'job'); \z, not $,
@@ -159,7 +165,64 @@ function Find-WrapperProcess {
   return $null
 }
 
+# A start (or -Replace) of this name holds the lock right now.
+function Test-StartInProgress {
+  $lockFile = Join-Path $Root ".lock-$Name"
+  if (-not (Test-Path -LiteralPath $lockFile -PathType Leaf)) { return $false }
+  try {
+    $fs = New-Object IO.FileStream($lockFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    $fs.Dispose()
+    return $false
+  } catch [IO.FileNotFoundException] { return $false
+  } catch { return $true }
+}
+
+# The wrapper is gone, but the command it started may still run (someone
+# killed only the wrapper). Its process has the wrapper as parent and was
+# created after it.
+function Find-OrphanCommand($Job) {
+  $jobPid = Get-Prop $Job 'pid'
+  $ticks = [long](Get-Prop $Job 'processStartTicks')
+  if (-not $jobPid -or $ticks -eq 0) { return $null }
+  try {
+    $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $([int]$jobPid)" -ErrorAction Stop)
+  } catch { return $null }
+  # Only the cmd.exe the wrapper starts first thing, running command.cmd: a
+  # process that merely got the wrapper's old PID has other children.
+  $limit = $ticks + [TimeSpan]::FromSeconds(30).Ticks
+  foreach ($k in $kids) {
+    if ($k.Name -ne 'cmd.exe' -or -not $k.CommandLine -or $k.CommandLine -notmatch 'command\.cmd') { continue }
+    if (-not $k.CreationDate) { continue }
+    $c = $k.CreationDate.ToUniversalTime().Ticks
+    if ($c -ge $ticks -and $c -le $limit) { return $k.ProcessId }
+  }
+  return $null
+}
+
 function Get-JobState {
+  # Mid-way through a start or -Replace the folder can be missing, or job.json
+  # can come from the old folder and done.txt from the new one. That is not a
+  # dead job: a bad-looking answer is only given once it reads the same twice
+  # in a row with no start in progress.
+  $s = Get-JobStateOnce
+  for ($i = 0; $i -lt 10; $i++) {
+    if ($s.state -notin @('missing', 'died', 'unknown')) { return $s }
+    if (Test-StartInProgress) {
+      $s = @{ state = 'running'; code = 4; exit = $null; detail = 'a start of this name is in progress' }
+      Start-Sleep -Milliseconds 300
+      $s2 = Get-JobStateOnce
+      if ($s2.state -notin @('missing', 'died', 'unknown')) { return $s2 }
+      continue
+    }
+    Start-Sleep -Milliseconds 300
+    $s2 = Get-JobStateOnce
+    if ($s2.state -eq $s.state -and $s2.detail -eq $s.detail -and -not (Test-StartInProgress)) { return $s2 }
+    $s = $s2
+  }
+  return $s
+}
+
+function Get-JobStateOnce {
   if (-not (Test-Path -LiteralPath $JobDir -PathType Container)) {
     return @{ state = 'missing'; code = 6; exit = $null; detail = "no job folder $JobDir" }
   }
@@ -185,6 +248,10 @@ function Get-JobState {
       return @{ state = 'running'; code = 4; exit = $null; detail = "pid $found (found by its run.cmd; job.json has no pid)" }
     }
     return @{ state = 'unknown'; code = 3; exit = $null; detail = 'no process id was recorded and no process runs this job (the launcher stopped early?)' }
+  }
+  $orphan = Find-OrphanCommand $job
+  if ($orphan) {
+    return @{ state = 'running'; code = 4; exit = $null; detail = "the wrapper (pid $($job.pid)) was killed but the command (pid $orphan) still runs; no done.txt will be written, so this job will end as died. Stop it with: taskkill /PID $orphan /T /F" }
   }
   return @{ state = 'died'; code = 3; exit = $null; detail = "pid $($job.pid) is gone and done.txt was never written (killed, crashed or the machine restarted)" }
 }
@@ -234,11 +301,15 @@ switch ($Action) {
         $lock = New-Object IO.FileStream((Join-Path $Root ".lock-$Name"), [IO.FileMode]::OpenOrCreate,
           [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
       } catch {
-        Fail "another start of '$Name' is in progress"
+        $hr = 0
+        if ($_.Exception.InnerException) { $hr = $_.Exception.InnerException.HResult } else { $hr = $_.Exception.HResult }
+        if (($hr -band 0xFFFF) -eq 32) { Fail "another start of '$Name' is in progress" }
+        Fail "cannot create the lock file in $Root : $($_.Exception.Message)"
       }
 
       if (Test-Path -LiteralPath $JobDir) {
-        $s = Get-JobState
+        # We hold the lock ourselves, so ask without the in-progress check.
+        $s = Get-JobStateOnce
         if ($s.state -eq 'running') { Fail "job '$Name' is still running ($($s.detail))" }
         if (-not $Replace) { Fail "job '$Name' already exists ($($s.state)); use -Replace to move it aside, or another name" }
         $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
@@ -255,23 +326,30 @@ switch ($Action) {
       $token = [guid]::NewGuid().ToString('N')
       $comspec = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
       $body = ($Command -replace "`r`n", "`n" -replace "`r", "`n").Split("`n")
-      # '@echo off' first, as in any batch file; 'echo on' in the command undoes it.
-      [IO.File]::WriteAllText($CmdFile, ((@('@echo off') + $body) -join "`r`n") + "`r`n", $Utf8NoBom)
+      foreach ($l in $body) {
+        # cmd silently cuts longer lines, which would change the command.
+        if ($l.Length -gt 8000) { Fail "a command line is $($l.Length) characters long; cmd cuts lines over 8191, so keep each line under 8000 (put long commands in a script file)" }
+      }
+      # '@echo off' first, as in any batch file; 'echo on' in the command undoes
+      # it. The command changes to the work folder itself (exit code 267, the
+      # Windows code for "invalid directory", when that fails).
+      $head = @('@echo off', "cd /d `"$WorkDir`" || exit /b 267")
+      [IO.File]::WriteAllText($CmdFile, (($head + $body) -join "`r`n") + "`r`n", $Utf8NoBom)
 
       # The command runs in its own cmd process: its variables, labels,
       # goto and exit cannot touch the wrapper. stdin is NUL, so a
       # "Terminate batch job (Y/N)?" prompt cannot hang the job.
+      # Paths inside the wrapper are always fully quoted or relative: the
+      # command is started as .\command.cmd from the job folder, so a root
+      # like C:\R&D cannot split the line. An ERRORLEVEL variable inherited
+      # from the environment would hide the real exit code, so it is cleared.
       $lines = @(
         '@echo off',
+        'set "ERRORLEVEL="',
         'chcp 65001 >nul',
-        "cd /d `"$WorkDir`"",
-        'if errorlevel 1 (',
-        '  >"%~dp0done.tmp" echo exit=267',
-        '  goto :lt_finish',
-        ')',
-        "`"$comspec`" /d /s /c `"`"%~dp0command.cmd`"`" <nul >`"%~dp0output.log`" 2>&1",
+        'cd /d "%~dp0"',
+        "`"$comspec`" /d /c .\command.cmd <nul >`"%~dp0output.log`" 2>&1",
         '>"%~dp0done.tmp" echo exit=%ERRORLEVEL%',
-        ':lt_finish',
         ">>`"%~dp0done.tmp`" echo token=$token",
         '>>"%~dp0done.tmp" echo finished=%DATE% %TIME%',
         'move /y "%~dp0done.tmp" "%~dp0done.txt" >nul',
@@ -299,6 +377,7 @@ switch ($Action) {
     Write-Output "long-task ${Name}: started, pid $($job.pid)"
     Write-Output "  folder: $JobDir"
     Write-Output "  check:  long-task.ps1 status -Name $Name    wait: long-task.ps1 wait -Name $Name"
+    Write-Output "  stop:   taskkill /PID $($job.pid) /T /F"
     exit 0
   }
 

@@ -24,7 +24,7 @@ The fix for the first one is to run the job **outside the harness**, as its own 
 
 `start` writes your command to `command.cmd` and a small wrapper `run.cmd`, and launches the wrapper with `Start-Process cmd.exe` in a hidden window. That process is not a background task the harness tracks, so it keeps running when the shell that started it ends or is killed. The wrapper runs `command.cmd` in a cmd process of its own, with input from `NUL`, and when that ends it writes `done.txt` with the exit code and a token from `job.json`. It writes the file under another name first and renames it, so nobody reads a half-written file.
 
-Because the command runs in its own process, nothing in it can change the result the wrapper records: not `set ERRORLEVEL=0`, not a `goto` to a label, not a plain `exit`. With input from `NUL`, a child that ends with a Ctrl+C code cannot leave the job hanging on "Terminate batch job (Y/N)?".
+Because the command runs in its own process, the usual batch-file accidents cannot change the result the wrapper records: not `set ERRORLEVEL=0` (an `ERRORLEVEL` variable inherited from the environment is cleared too), not a `goto` to some label, not a plain `exit`. With input from `NUL`, a child that ends with a Ctrl+C code cannot leave the job hanging on "Terminate batch job (Y/N)?". This guards against mistakes, not against a command written to cheat: one that kills its own wrapper and writes a fake `done.txt`, or deletes `run.cmd`, can still mislead `status`.
 
 What was tested: the job survives its launcher being killed, and the harness stopping the background shell that started it. What was not: quitting Claude Code completely. On the machine this was built on, the started process still belongs to the harness's Windows job object; if your setup kills that whole job object on exit, the job goes with it, and `status` then honestly says died.
 
@@ -34,13 +34,13 @@ Each job has a folder `<root>\<name>\`:
 |---|---|
 | `command.cmd` | your command, with `@echo off` in front |
 | `run.cmd` | the wrapper that runs it and writes `done.txt` |
-| `job.json` | command, folder, start time, process id and the process's own start time |
+| `job.json` | command, folder, token, start time, process id of the wrapper and that process's own start time |
 | `output.log` | everything the command printed (stdout and stderr) |
 | `done.txt` | `exit=<code>` and the job's token, written by the wrapper after the command has returned |
 
 The root is `-Root` if given, else `$env:LONG_TASK_ROOT`, else `long-tasks` in your local application data folder (not the temp folder, which cleanup tools empty). A relative path is relative to the current PowerShell location.
 
-Job names are 1 to 64 letters, digits, dots, dashes and underscores, starting with a letter or digit and not ending with a dot. Windows device names (`con`, `nul`, `com1.txt`, ...) are refused, because they are not real folders.
+Job names are 1 to 64 letters, digits, dots, dashes and underscores, starting with a letter or digit and not ending with a dot. Windows device names (`con`, `nul`, `com1.txt`, ...) are refused, because they are not real folders. Folder paths may contain spaces, `&`, `^`, `!`, parentheses and non-ASCII letters; `%` and `"` are refused.
 
 ### Three states, and why "died" matters
 
@@ -49,6 +49,8 @@ Job names are 1 to 64 letters, digits, dots, dashes and underscores, starting wi
 - **running**: the wrapper process is alive. That is checked first, so a `done.txt` the command wrote itself does not end the job early. It must be the same process: Windows reuses process ids, so the script also compares the process start time saved at launch. If `job.json` has no process id (the launcher was stopped in the middle of `start`), it looks for a `cmd.exe` running this job's `run.cmd`.
 - **done**: the wrapper is gone and `done.txt` with this job's token exists. Exit code 0 is success, anything else is a failure, and an unreadable `done.txt` is never treated as success.
 - **died**: the process is gone and `done.txt` was never written. That is what a killed job, a crash or a restart look like.
+
+Two cases in between are reported as running, with a note. While a `start` or `-Replace` of the same name is under way, the folder can be missing or half-written for a moment, so a state that looks dead is checked again before it is reported. If someone killed only the wrapper (`taskkill /PID <pid>` without `/T`), the command itself may still run; `status` says so and names its process id, and the job ends as died because nobody is left to write `done.txt`. To stop a job, kill the whole tree: `taskkill /PID <pid from job.json> /T /F` (`start` prints this line).
 
 "Done" means the command returned. A program it started with `start` and did not wait for can still be running, and may still hold `output.log` open. If you need to wait for it, use `start /wait` or call the program directly.
 
@@ -61,7 +63,7 @@ A watcher that only waits for `done.txt` would wait forever on a job that died. 
 | 3 | died, or state unknown |
 | 4 | still running (`status`), or the time limit ran out (`wait -TimeoutMinutes`) |
 | 6 | no job of that name |
-| 2 | bad arguments, or `start` refused |
+| 2 | bad arguments (including unknown ones and typos), or `start` refused or failed |
 
 On a failure or a dead job, the last five lines of `output.log` are printed under the status line, in the same write. `-Json` prints only one JSON line.
 
@@ -78,7 +80,7 @@ The command is written into `command.cmd` as it is, so it is **cmd syntax**: `&`
 .\long-task.ps1 start -Name train -Command 'python -u train.py --epochs 40'
 ```
 
-The exit code is the one the command ends with; `exit /b 3` and `exit 3` both give 3. The job's cmd writes all its output to `output.log`, so do not write to that file from the command (cmd will say the file is in use). Non-ASCII text in the command, the output and the folder paths works (the wrapper switches the console to UTF-8). Paths with `%` or `"` are refused.
+The exit code is the one the command ends with; `exit /b 3` and `exit 3` both give 3. A line may be at most 8000 characters (cmd silently cuts lines over 8191, which would change the command; `start` refuses those). Because input comes from `NUL`, `timeout /t 30` fails at once with "Input redirection is not supported"; wait with `ping -n 31 127.0.0.1 >nul` instead, and do not run anything that asks a question. The job's cmd writes all its output to `output.log`, so do not write to that file from the command (cmd will say the file is in use). Non-ASCII text in the command, the output and the folder paths works (the wrapper switches the console to UTF-8).
 
 If PowerShell refuses to run the script (the default policy on some machines, or a file downloaded as a ZIP), run it with `powershell -NoProfile -ExecutionPolicy Bypass -File long-task.ps1 ...`, or unblock the file once with `Unblock-File .\long-task.ps1`.
 
@@ -142,7 +144,7 @@ Two things that are easy to miss:
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
 ```
 
-52 tests start real hidden processes: success, failure codes, a killed job, `exit` without `/b`, a reused process id, a garbled `done.txt`, refusing a running name, `-Replace` keeping the old folder, `)`, `&`, `%%`, multi-line commands, Czech characters in the output and in the folder path, the work folder, the time limit and a job that outlives its killed launcher. They also cover what a blind review of the first version broke: a command that sets `ERRORLEVEL`, jumps to a wrapper label, changes the wrapper's variables or forges `done.txt`, a child ending with a Ctrl+C code, device names and trailing dots as job names, four parallel `start -Replace` of one name, a running job whose process id was never recorded, and a relative `-Root`. CI runs them on Windows with Windows PowerShell 5.1 and PowerShell 7. The power settings are not tested in CI; they are only documented.
+64 tests, most of them with real hidden processes: success, failure codes, a killed job, `exit` without `/b`, a reused process id and a garbled `done.txt` (both simulated with hand-written files), refusing a running name, `-Replace` keeping the old folder, `)`, `&`, `%%`, multi-line commands, Czech characters in the output and in the folder path, the work folder, the time limit and a job that outlives its killed launcher. They also cover what a blind review of the first version broke: a command that sets `ERRORLEVEL`, jumps to a wrapper label, changes the wrapper's variables or forges `done.txt`, a child ending with a Ctrl+C code, device names and trailing dots as job names, four parallel `start -Replace` of one name, a running job whose process id was never recorded, and a relative `-Root`. And what a second round broke: an `ERRORLEVEL` variable in the environment, typos in arguments, `&` and `^` in the root path, a line too long for cmd, a killed wrapper whose command runs on, `status` during repeated `-Replace`, and a lock file that cannot be created. CI runs them on Windows with Windows PowerShell 5.1 and PowerShell 7. The power settings are not tested in CI; they are only documented.
 
 ## License
 
@@ -154,11 +156,11 @@ MIT, see [LICENSE](LICENSE).
 
 Dlouhá úloha spuštěná v Claude Code na pozadí na notebooku s Windows většinou neumře kvůli chybě v kódu. Umře, protože harness při nedostatku paměti sám ukončí background shelly (stalo se to i s několika GB volné RAM), nebo protože notebook usne.
 
-- **Skript [long-task.ps1](long-task.ps1)** spustí úlohu mimo harness jako samostatný skrytý proces (`Start-Process cmd.exe`). Příkaz běží ve vlastním cmd, takže výsledek nepřepíše ani `set ERRORLEVEL`, ani `goto`, ani `exit`. Po skončení zapíše `done.txt` s návratovým kódem. `status` a `wait` hlásí tři stavy: běží, hotovo (s kódem), umřela. Umřela znamená, že proces zmizel a `done.txt` nikdy nevznikl. Hlídač, který čeká jen na `done.txt`, by na mrtvou úlohu čekal věčně.
+- **Skript [long-task.ps1](long-task.ps1)** spustí úlohu mimo harness jako samostatný skrytý proces (`Start-Process cmd.exe`). Příkaz běží ve vlastním cmd, takže výsledek omylem nepřepíše ani `set ERRORLEVEL`, ani `goto`, ani `exit` (proti příkazu, který podvádí schválně, to ochrana není). Úlohu zastavíte celou přes `taskkill /PID <pid> /T /F`. Vstup je z `NUL`, takže místo `timeout /t` čekejte přes `ping`. Po skončení zapíše `done.txt` s návratovým kódem. `status` a `wait` hlásí tři stavy: běží, hotovo (s kódem), umřela. Umřela znamená, že proces zmizel a `done.txt` nikdy nevznikl. Hlídač, který čeká jen na `done.txt`, by na mrtvou úlohu čekal věčně.
 - **Hlídání:** na pozadí se pouští jen `wait`, ne úloha. Když harness zabije hlídače, úloze se nic nestane a stačí pustit nový `wait`. `wait` vypíše výsledek vždy jednou, i při pádu (stavový řádek a při chybě konec logu), takže Monitor nikdy nemlčí. Monitoru dejte `timeout_ms` 1800000 a `wait` kratší limit.
 - **Spánek:** tabulka `powercfg` výš (víko na nabíječce nic nedělá, na síti nikdy spát, na baterii až po 60 minutách) a u každého řádku příkaz zpět. Před změnou si opište současné hodnoty z `powercfg /query`, ty jsou to pravé „zpět“.
 
-52 testů spouští skutečné procesy (i zabitou úlohu, recyklované ID procesu, podvržený `done.txt`, souběžné starty a češtinu v cestě), CI běží na Windows v PowerShellu 5.1 i 7.
+64 testů, většina se skutečnými procesy (zabitá úloha, zabitý jen wrapper, podvržený `done.txt`, souběžné starty, `&` a čeština v cestě; recyklované ID procesu je simulované), CI běží na Windows v PowerShellu 5.1 i 7.
 
 ---
 

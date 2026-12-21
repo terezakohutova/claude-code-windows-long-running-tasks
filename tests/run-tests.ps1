@@ -228,10 +228,78 @@ try {
   New-Item -ItemType Directory -Path $here | Out-Null
   $out = & $Shell -NoProfile -ExecutionPolicy Bypass -Command "Set-Location -LiteralPath '$here'; & '$Script' start -Name rel -Root 'sub' -Command 'echo x'; exit `$LASTEXITCODE"
   Check 'relative -Root follows Set-Location' ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath (Join-Path $here 'sub\rel\run.cmd'))) ($out -join ' ')
+
+  # 22. An ERRORLEVEL variable in the environment does not replace the real code.
+  $env:ERRORLEVEL = '0'
+  try { Invoke-LT @('start', '-Name', 'envel', '-Command', 'exit /b 5') | Out-Null } finally { Remove-Item Env:ERRORLEVEL }
+  $w = Wait-LT 'envel'
+  Check 'inherited ERRORLEVEL=0 does not hide exit 5' ($w.code -eq 1 -and $w.out -match 'exit=5') $w.out
+
+  # 23. Bad arguments exit 2, never 1 (1 means "the job failed").
+  foreach ($bad in @(
+      @('status', '-Name', 'ok', '-PollSeconds', '0'),
+      @('wait', '-Name', 'ok', '-PolSeconds', '60'),
+      @('bogus', '-Name', 'ok'),
+      @('status'),
+      @('status', '-Name', 'ok', '-TimeoutMinutes', 'abc'))) {
+    $r = Invoke-LT $bad
+    Check "bad arguments '$($bad -join ' ')' -> 2" ($r.code -eq 2) "$($r.code) $($r.out)"
+  }
+
+  # 24. & and ^ in the root path: the command still runs.
+  $oddRoot = Join-Path $Root 'R&D x^y'
+  $out = & $Shell -NoProfile -ExecutionPolicy Bypass -File $Script start -Name odd -Root $oddRoot -Command "echo ran ok`r`nexit /b 3" 2>&1
+  $out = & $Shell -NoProfile -ExecutionPolicy Bypass -File $Script wait -Name odd -Root $oddRoot -PollSeconds 1 2>&1
+  $code = $LASTEXITCODE
+  $log = [IO.File]::ReadAllText((Join-Path $oddRoot 'odd\output.log'))
+  Check 'root with & and ^: command ran, exit=3' ($code -eq 1 -and ($out -join ' ') -match 'exit=3' -and $log -match 'ran ok') "$code $($out -join ' ') | $log"
+
+  # 25. A command line cmd would cut is refused.
+  $r = Invoke-LT @('start', '-Name', 'toolong', '-Command', ('rem ' + ('A' * 8300) + ' & exit /b 7'))
+  Check 'line over 8000 characters is refused' ($r.code -eq 2) $r.out
+
+  # 26. Only the wrapper killed: the command still runs and that is what status says.
+  Invoke-LT @('start', '-Name', 'halfkill', '-Command', "ping -n 8 127.0.0.1 >nul`r`nexit /b 9") | Out-Null
+  $j = Get-Content -Raw (Join-Path $Root 'halfkill\job.json') | ConvertFrom-Json
+  Start-Sleep -Seconds 1
+  & taskkill.exe /PID $j.pid /F | Out-Null
+  Start-Sleep -Milliseconds 500
+  $s = Invoke-LT @('status', '-Name', 'halfkill')
+  Check 'wrapper killed, command alive -> running with a warning' ($s.code -eq 4 -and $s.out -match 'still runs') $s.out
+  $w = Wait-LT 'halfkill'
+  Check 'and died once the command ends (no done.txt)' ($w.code -eq 3 -and $w.out -match 'died') $w.out
+
+  # 27. status while -Replace runs again and again never says died or missing.
+  Invoke-LT @('start', '-Name', 'churn', '-Command', 'echo 0') | Out-Null
+  Wait-LT 'churn' | Out-Null
+  $loop = "foreach (`$i in 1..20) { & '$Script' start -Name churn -Replace -Root '$Root' -Command 'echo x' | Out-Null; Start-Sleep -Milliseconds 100 }"
+  $churner = Start-Process -FilePath $Shell -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "`"$loop`"")
+  $bad = @()
+  $seen = 0
+  while (-not $churner.HasExited) {
+    $r = Invoke-LT @('status', '-Name', 'churn', '-Json')
+    $seen++
+    if ($r.code -in @(3, 6)) { $bad += $r.out }
+  }
+  Check "status during repeated -Replace: no died/missing ($seen checks)" ($bad.Count -eq 0 -and $seen -ge 3) ($bad -join ' / ')
+
+  # 28. A lock that cannot be created is reported as such, not as "in progress".
+  New-Item -ItemType Directory -Path (Join-Path $Root '.lock-blocked') | Out-Null
+  $r = Invoke-LT @('start', '-Name', 'blocked', '-Command', 'echo x')
+  Check 'unusable lock path -> code 2 with the real reason' ($r.code -eq 2 -and $r.out -notmatch 'in progress') $r.out
 }
 finally {
   Write-Output ''
   Write-Output "$script:Passed passed, $script:Failed failed"
-  Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
+  # Stop whatever jobs are left, then remove the test root.
+  Get-ChildItem -LiteralPath $Root -Recurse -Filter job.json -ErrorAction SilentlyContinue | ForEach-Object {
+    try { $j = Get-Content -Raw -LiteralPath $_.FullName | ConvertFrom-Json; if ($j.pid -and $j.pid -ne $PID) { & taskkill.exe /PID $j.pid /T /F 2>$null | Out-Null } } catch { }
+  }
+  foreach ($try in 1..10) {
+    Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $Root)) { break }
+    Start-Sleep -Seconds 1
+  }
+  if (Test-Path -LiteralPath $Root) { Write-Output "note: could not remove $Root" }
 }
 exit $script:Failed

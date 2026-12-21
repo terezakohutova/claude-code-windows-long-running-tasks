@@ -27,47 +27,78 @@
   .\long-task.ps1 start -Name archive -Command 'robocopy C:\data D:\backup /E'
   .\long-task.ps1 wait -Name archive
 #>
-# No [CmdletBinding()] and no validation attributes on purpose: a binding
-# error would end the script with exit 1, which here means "the job failed".
-# Every argument is checked below and a bad one exits 2.
-param(
-  [string]$Action,
-
-  [string]$Name,
-
-  # start: the command, in cmd syntax. Several lines are allowed.
-  # A literal percent sign must be written as %%.
-  [string]$Command,
-
-  # start: folder the command runs in. Default: the current folder.
-  [string]$WorkDir,
-
-  # Folder that holds the job folders. Default: $env:LONG_TASK_ROOT, else
-  # <local app data>\long-tasks. -Root wins over the variable.
-  [string]$Root,
-
-  # start: if a finished or dead job of the same name exists, move its folder
-  # aside (to <name>~<time stamp>) instead of refusing. Never deletes.
-  [switch]$Replace,
-
-  # wait: seconds between checks, and an optional limit in minutes (0 = none).
-  [string]$PollSeconds = '30',
-  [string]$TimeoutMinutes = '0',
-
-  # status / wait: print the state as one JSON line instead of text.
-  [switch]$Json
-)
+# No param() block on purpose. PowerShell's own parameter binding fails with
+# exit 1 on a typo, a repeated or ambiguous option or a missing value, and 1
+# here means "the job failed". So every argument arrives in $args and is
+# checked by hand; anything wrong exits 2.
+#
+#   <start|status|wait> -Name <name> [-Command <cmd>] [-WorkDir <dir>]
+#     [-Root <dir>] [-Replace] [-PollSeconds <1-3600>] [-TimeoutMinutes <n>] [-Json]
+#
+# -Command   start: the command, in cmd syntax; several lines allowed; a
+#            literal percent sign is %%.
+# -WorkDir   start: folder the command runs in (default: current folder).
+# -Root      folder holding the job folders (default: $env:LONG_TASK_ROOT,
+#            else <local app data>\long-tasks); -Root wins over the variable.
+# -Replace   start: move a finished or dead job of the same name aside to
+#            <name>~<time stamp> instead of refusing. Never deletes.
+# -PollSeconds, -TimeoutMinutes   wait: seconds between checks (default 30)
+#            and a limit in minutes (default 0 = none).
+# -Json      status / wait: print the state as one JSON line.
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 
+$Action = $null; $Name = $null; $Command = $null; $WorkDir = $null; $Root = $null
+$PollSeconds = '30'; $TimeoutMinutes = '0'; $Replace = $false; $Json = $false
+$argList = @($args | ForEach-Object { "$_" })
+if ($argList -contains '-Json' -or $argList -contains '-json') { $Json = $true }
+
 function Fail([string]$Message) {
   [Console]::Error.WriteLine("long-task: $Message")
+  if ($Json) {
+    $o = [ordered]@{ name = $Name; state = 'error'; exit = $null; detail = $Message; dir = $null }
+    Write-Output ((New-Object psobject -Property $o) | ConvertTo-Json -Compress)
+  }
   exit 2
 }
 
-if ($args.Count -gt 0) { Fail "unknown argument(s): $($args -join ' ')" }
-if ($Action -notin @('start', 'status', 'wait')) { Fail "the first argument must be start, status or wait" }
+$valueOptions = @('name', 'command', 'workdir', 'root', 'pollseconds', 'timeoutminutes')
+$switchOptions = @('replace', 'json')
+$seen = @{}
+$i = 0
+while ($i -lt $argList.Count) {
+  $tok = $argList[$i]
+  if ($i -eq 0) {
+    if ($tok -notin @('start', 'status', 'wait')) { Fail "the first argument must be start, status or wait (got '$tok')" }
+    $Action = $tok.ToLowerInvariant(); $i++; continue
+  }
+  if ($tok -notmatch '^-([A-Za-z]+):?\z') { Fail "unexpected argument '$tok' (options are -Name, -Command, -WorkDir, -Root, -Replace, -PollSeconds, -TimeoutMinutes, -Json)" }
+  $opt = $Matches[1].ToLowerInvariant()
+  if ($seen.ContainsKey($opt)) { Fail "-$opt is given twice" }
+  $seen[$opt] = $true
+  if ($switchOptions -contains $opt) {
+    if ($tok.EndsWith(':')) { Fail "-$opt is a switch and takes no value" }
+    if ($opt -eq 'replace') { $Replace = $true } else { $Json = $true }
+    $i++; continue
+  }
+  if ($valueOptions -notcontains $opt) { Fail "unknown option '$tok'" }
+  if ($i + 1 -ge $argList.Count) { Fail "-$opt needs a value" }
+  $val = $argList[$i + 1]
+  switch ($opt) {
+    'name'           { $Name = $val }
+    'command'        { $Command = $val }
+    'workdir'        { $WorkDir = $val }
+    'root'           { $Root = $val }
+    'pollseconds'    { $PollSeconds = $val }
+    'timeoutminutes' { $TimeoutMinutes = $val }
+  }
+  $i += 2
+}
+if (-not $Action) { Fail "the first argument must be start, status or wait" }
+if ($Action -ne 'start') {
+  foreach ($o in @('command', 'workdir', 'replace')) { if ($seen.ContainsKey($o)) { Fail "-$o is only for start" } }
+}
 if (-not $Name) { Fail "-Name is required" }
 $n = 0
 if (-not [int]::TryParse($PollSeconds, [ref]$n) -or $n -lt 1 -or $n -gt 3600) { Fail "-PollSeconds must be a whole number from 1 to 3600" }
@@ -102,6 +133,8 @@ try {
   Fail "cannot use the root folder '$Root': $($_.Exception.Message)"
 }
 if ($Root -match '[%"]') { Fail "the root folder path must not contain % or a double quote" }
+# cmd cannot use a UNC path as its current folder, and the wrapper runs there.
+if ($Root.StartsWith('\\')) { Fail "the root folder must be on a drive letter, not a UNC path ($Root); map a drive first" }
 
 $JobDir   = Join-Path $Root $Name
 $JobFile  = Join-Path $JobDir 'job.json'
@@ -187,11 +220,12 @@ function Find-OrphanCommand($Job) {
   try {
     $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $([int]$jobPid)" -ErrorAction Stop)
   } catch { return $null }
-  # Only the cmd.exe the wrapper starts first thing, running command.cmd: a
-  # process that merely got the wrapper's old PID has other children.
+  # Only the cmd.exe this wrapper started: it carries the job's token on its
+  # command line, so the child of another job that got the same PID is not it.
   $limit = $ticks + [TimeSpan]::FromSeconds(30).Ticks
   foreach ($k in $kids) {
-    if ($k.Name -ne 'cmd.exe' -or -not $k.CommandLine -or $k.CommandLine -notmatch 'command\.cmd') { continue }
+    $token = Get-Prop $Job 'token'
+    if ($k.Name -ne 'cmd.exe' -or -not $k.CommandLine -or -not $token -or $k.CommandLine.IndexOf("lt-$token") -lt 0) { continue }
     if (-not $k.CreationDate) { continue }
     $c = $k.CreationDate.ToUniversalTime().Ticks
     if ($c -ge $ticks -and $c -le $limit) { return $k.ProcessId }
@@ -290,6 +324,13 @@ switch ($Action) {
     $WorkDir = (Resolve-Path -LiteralPath $WorkDir).ProviderPath
     if ($WorkDir -match '[%"]') { Fail "the work folder path must not contain % or a double quote" }
 
+    $body = ($Command -replace "`r`n", "`n" -replace "`r", "`n").Split("`n")
+    foreach ($l in $body) {
+      # cmd silently cuts longer lines, which would change the command.
+      # Checked before anything on disk is touched.
+      if ($l.Length -gt 8000) { Fail "a command line is $($l.Length) characters long; cmd cuts lines over 8191, so keep each line under 8000 (put long commands in a script file)" }
+    }
+
     $lock = $null
     try {
       New-Item -ItemType Directory -Path $Root -Force | Out-Null
@@ -325,11 +366,6 @@ switch ($Action) {
 
       $token = [guid]::NewGuid().ToString('N')
       $comspec = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
-      $body = ($Command -replace "`r`n", "`n" -replace "`r", "`n").Split("`n")
-      foreach ($l in $body) {
-        # cmd silently cuts longer lines, which would change the command.
-        if ($l.Length -gt 8000) { Fail "a command line is $($l.Length) characters long; cmd cuts lines over 8191, so keep each line under 8000 (put long commands in a script file)" }
-      }
       # '@echo off' first, as in any batch file; 'echo on' in the command undoes
       # it. The command changes to the work folder itself (exit code 267, the
       # Windows code for "invalid directory", when that fails).
@@ -348,7 +384,7 @@ switch ($Action) {
         'set "ERRORLEVEL="',
         'chcp 65001 >nul',
         'cd /d "%~dp0"',
-        "`"$comspec`" /d /c .\command.cmd <nul >`"%~dp0output.log`" 2>&1",
+        "`"$comspec`" /d /c .\command.cmd lt-$token <nul >`"%~dp0output.log`" 2>&1",
         '>"%~dp0done.tmp" echo exit=%ERRORLEVEL%',
         ">>`"%~dp0done.tmp`" echo token=$token",
         '>>"%~dp0done.tmp" echo finished=%DATE% %TIME%',

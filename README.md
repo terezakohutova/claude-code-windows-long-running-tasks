@@ -40,7 +40,9 @@ Each job has a folder `<root>\<name>\`:
 
 The root is `-Root` if given, else `$env:LONG_TASK_ROOT`, else `long-tasks` in your local application data folder (not the temp folder, which cleanup tools empty). A relative path is relative to the current PowerShell location.
 
-Job names are 1 to 64 letters, digits, dots, dashes and underscores, starting with a letter or digit and not ending with a dot. Windows device names (`con`, `nul`, `com1.txt`, ...) are refused, because they are not real folders. Folder paths may contain spaces, `&`, `^`, `!`, parentheses and non-ASCII letters; `%` and `"` are refused.
+Job names are 1 to 64 letters, digits, dots, dashes and underscores, starting with a letter or digit and not ending with a dot. Windows device names (`con`, `nul`, `com1.txt`, ...) are refused, because they are not real folders. Folder paths may contain spaces, `&`, `^`, `!`, parentheses and non-ASCII letters; `%` and `"` are refused, and so is a root on a UNC path (`\\server\share`), because cmd cannot run in one; map a drive letter instead.
+
+Options are written in full (`-Name`, not `-N`), each at most once, and `-Command`, `-WorkDir` and `-Replace` only with `start`. The script parses its arguments itself, so a typo, a repeated option or a missing value exits 2 with a message, never 1 (which would read as "the job failed"); with `-Json` that message comes as a JSON line with `"state":"error"`.
 
 ### Three states, and why "died" matters
 
@@ -63,7 +65,7 @@ A watcher that only waits for `done.txt` would wait forever on a job that died. 
 | 3 | died, or state unknown |
 | 4 | still running (`status`), or the time limit ran out (`wait -TimeoutMinutes`) |
 | 6 | no job of that name |
-| 2 | bad arguments (including unknown ones and typos), or `start` refused or failed |
+| 2 | bad arguments (unknown, repeated, misspelled or missing a value), or `start` refused or failed |
 
 On a failure or a dead job, the last five lines of `output.log` are printed under the status line, in the same write. `-Json` prints only one JSON line.
 
@@ -80,7 +82,9 @@ The command is written into `command.cmd` as it is, so it is **cmd syntax**: `&`
 .\long-task.ps1 start -Name train -Command 'python -u train.py --epochs 40'
 ```
 
-The exit code is the one the command ends with; `exit /b 3` and `exit 3` both give 3. A line may be at most 8000 characters (cmd silently cuts lines over 8191, which would change the command; `start` refuses those). Because input comes from `NUL`, `timeout /t 30` fails at once with "Input redirection is not supported"; wait with `ping -n 31 127.0.0.1 >nul` instead, and do not run anything that asks a question. The job's cmd writes all its output to `output.log`, so do not write to that file from the command (cmd will say the file is in use). Non-ASCII text in the command, the output and the folder paths works (the wrapper switches the console to UTF-8).
+The exit code is the one the command ends with; `exit /b 3` and `exit 3` both give 3. A line may be at most 8000 characters (cmd silently cuts lines over 8191, which would change the command; `start` refuses those). Because input comes from `NUL`, `timeout /t 30` fails at once with "Input redirection is not supported"; wait with `ping -n 31 127.0.0.1 >nul` instead, and do not run anything that asks a question. `%1` inside the command is an internal job token; the command takes no arguments of its own. Shells started by Claude Code set `NoDefaultCurrentDirectoryInExePath`, which the job inherits, so call a script in the work folder as `.\build.cmd`, not `build.cmd`.
+
+If `start` itself is killed in the middle (within a second or so), the job may be left half-started; `status` then says what it found, and a wrapper that never got going can be stopped with `taskkill /PID <pid> /T /F` and started again with `-Replace`. The job's cmd writes all its output to `output.log`, so do not write to that file from the command (cmd will say the file is in use). Non-ASCII text in the command, the output and the folder paths works (the wrapper switches the console to UTF-8).
 
 If PowerShell refuses to run the script (the default policy on some machines, or a file downloaded as a ZIP), run it with `powershell -NoProfile -ExecutionPolicy Bypass -File long-task.ps1 ...`, or unblock the file once with `Unblock-File .\long-task.ps1`.
 
@@ -144,7 +148,7 @@ Two things that are easy to miss:
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
 ```
 
-64 tests, most of them with real hidden processes: success, failure codes, a killed job, `exit` without `/b`, a reused process id and a garbled `done.txt` (both simulated with hand-written files), refusing a running name, `-Replace` keeping the old folder, `)`, `&`, `%%`, multi-line commands, Czech characters in the output and in the folder path, the work folder, the time limit and a job that outlives its killed launcher. They also cover what a blind review of the first version broke: a command that sets `ERRORLEVEL`, jumps to a wrapper label, changes the wrapper's variables or forges `done.txt`, a child ending with a Ctrl+C code, device names and trailing dots as job names, four parallel `start -Replace` of one name, a running job whose process id was never recorded, and a relative `-Root`. And what a second round broke: an `ERRORLEVEL` variable in the environment, typos in arguments, `&` and `^` in the root path, a line too long for cmd, a killed wrapper whose command runs on, `status` during repeated `-Replace`, and a lock file that cannot be created. CI runs them on Windows with Windows PowerShell 5.1 and PowerShell 7. The power settings are not tested in CI; they are only documented.
+76 tests, most of them with real hidden processes: success, failure codes, a killed job, `exit` without `/b`, a reused process id and a garbled `done.txt` (both simulated with hand-written files), refusing a running name, `-Replace` keeping the old folder, `)`, `&`, `%%`, multi-line commands, Czech characters in the output and in the folder path, the work folder, the time limit and a job that outlives its killed launcher. They also cover what a blind review of the first version broke: a command that sets `ERRORLEVEL`, jumps to a wrapper label, changes the wrapper's variables or forges `done.txt`, a child ending with a Ctrl+C code, device names and trailing dots as job names, four parallel `start -Replace` of one name, a running job whose process id was never recorded, and a relative `-Root`. And what a second round broke: an `ERRORLEVEL` variable in the environment, typos in arguments, `&` and `^` in the root path, a line too long for cmd, a killed wrapper whose command runs on, `status` during repeated `-Replace`, and a lock file that cannot be created. And from a third round: repeated, abbreviated and value-less options, a UNC root, a too-long line under `-Replace` (it must not move the old job), and a dead job whose process id now belongs to another job's wrapper. CI runs them on Windows with Windows PowerShell 5.1 and PowerShell 7. The power settings are not tested in CI; they are only documented.
 
 ## License
 
@@ -156,11 +160,11 @@ MIT, see [LICENSE](LICENSE).
 
 Dlouhá úloha spuštěná v Claude Code na pozadí na notebooku s Windows většinou neumře kvůli chybě v kódu. Umře, protože harness při nedostatku paměti sám ukončí background shelly (stalo se to i s několika GB volné RAM), nebo protože notebook usne.
 
-- **Skript [long-task.ps1](long-task.ps1)** spustí úlohu mimo harness jako samostatný skrytý proces (`Start-Process cmd.exe`). Příkaz běží ve vlastním cmd, takže výsledek omylem nepřepíše ani `set ERRORLEVEL`, ani `goto`, ani `exit` (proti příkazu, který podvádí schválně, to ochrana není). Úlohu zastavíte celou přes `taskkill /PID <pid> /T /F`. Vstup je z `NUL`, takže místo `timeout /t` čekejte přes `ping`. Po skončení zapíše `done.txt` s návratovým kódem. `status` a `wait` hlásí tři stavy: běží, hotovo (s kódem), umřela. Umřela znamená, že proces zmizel a `done.txt` nikdy nevznikl. Hlídač, který čeká jen na `done.txt`, by na mrtvou úlohu čekal věčně.
+- **Skript [long-task.ps1](long-task.ps1)** spustí úlohu mimo harness jako samostatný skrytý proces (`Start-Process cmd.exe`). Příkaz běží ve vlastním cmd, takže výsledek omylem nepřepíše ani `set ERRORLEVEL`, ani `goto`, ani `exit` (proti příkazu, který podvádí schválně, to ochrana není). Úlohu zastavíte celou přes `taskkill /PID <pid> /T /F`. Vstup je z `NUL`, takže místo `timeout /t` čekejte přes `ping`. Kořen nesmí být UNC cesta a volby se píšou celé (`-Name`, ne `-N`); chyba v argumentech vrací 2, nikdy 1. Po skončení zapíše `done.txt` s návratovým kódem. `status` a `wait` hlásí tři stavy: běží, hotovo (s kódem), umřela. Umřela znamená, že proces zmizel a `done.txt` nikdy nevznikl. Hlídač, který čeká jen na `done.txt`, by na mrtvou úlohu čekal věčně.
 - **Hlídání:** na pozadí se pouští jen `wait`, ne úloha. Když harness zabije hlídače, úloze se nic nestane a stačí pustit nový `wait`. `wait` vypíše výsledek vždy jednou, i při pádu (stavový řádek a při chybě konec logu), takže Monitor nikdy nemlčí. Monitoru dejte `timeout_ms` 1800000 a `wait` kratší limit.
 - **Spánek:** tabulka `powercfg` výš (víko na nabíječce nic nedělá, na síti nikdy spát, na baterii až po 60 minutách) a u každého řádku příkaz zpět. Před změnou si opište současné hodnoty z `powercfg /query`, ty jsou to pravé „zpět“.
 
-64 testů, většina se skutečnými procesy (zabitá úloha, zabitý jen wrapper, podvržený `done.txt`, souběžné starty, `&` a čeština v cestě; recyklované ID procesu je simulované), CI běží na Windows v PowerShellu 5.1 i 7.
+76 testů, většina se skutečnými procesy (zabitá úloha, zabitý jen wrapper, podvržený `done.txt`, souběžné starty, `&` a čeština v cestě; recyklované ID procesu je simulované), CI běží na Windows v PowerShellu 5.1 i 7.
 
 ---
 

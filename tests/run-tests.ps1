@@ -248,9 +248,11 @@ try {
 
   # 24. & and ^ in the root path: the command still runs.
   $oddRoot = Join-Path $Root 'R&D x^y'
+  $ErrorActionPreference = 'Continue'
   $out = & $Shell -NoProfile -ExecutionPolicy Bypass -File $Script start -Name odd -Root $oddRoot -Command "echo ran ok`r`nexit /b 3" 2>&1
   $out = & $Shell -NoProfile -ExecutionPolicy Bypass -File $Script wait -Name odd -Root $oddRoot -PollSeconds 1 2>&1
   $code = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
   $log = [IO.File]::ReadAllText((Join-Path $oddRoot 'odd\output.log'))
   Check 'root with & and ^: command ran, exit=3' ($code -eq 1 -and ($out -join ' ') -match 'exit=3' -and $log -match 'ran ok') "$code $($out -join ' ') | $log"
 
@@ -287,6 +289,55 @@ try {
   New-Item -ItemType Directory -Path (Join-Path $Root '.lock-blocked') | Out-Null
   $r = Invoke-LT @('start', '-Name', 'blocked', '-Command', 'echo x')
   Check 'unusable lock path -> code 2 with the real reason' ($r.code -eq 2 -and $r.out -notmatch 'in progress') $r.out
+
+  # 29. More argument mistakes, all exit 2 (PowerShell binding would give 1).
+  foreach ($bad in @(
+      @('status', '-Name', 'ok', '-R', 'x'),
+      @('status', '-Name', 'ok', '-Name', 'b'),
+      @('status', '-Name'),
+      @('status', '-Name', 'ok', '-Json:maybe'),
+      @('start', '-Name', 'x', '-Command', 'echo x', '-Replace:2'),
+      @('status', 'ok', 'extra1', 'extra2'),
+      @('status', '-Name', 'ok', '-Command', 'echo x'))) {
+    $r = Invoke-LT $bad
+    Check "bad arguments '$($bad -join ' ')' -> 2" ($r.code -eq 2) "$($r.code) $($r.out)"
+  }
+  $r = Invoke-LT @('status', '-Name', 'ok', '-Bogus', '-Json')
+  $o = $null; try { $o = ($r.out -split "`n" | Where-Object { $_ -match '^\{' } | Select-Object -First 1) | ConvertFrom-Json } catch { }
+  Check 'bad arguments with -Json still print a JSON line' ($r.code -eq 2 -and $o -and $o.state -eq 'error') $r.out
+
+  # 30. UNC root is refused up front (cmd cannot run in a UNC folder).
+  $unc = '\\localhost\' + ($Root.Substring(0, 1)) + '$' + $Root.Substring(2)
+  $ErrorActionPreference = 'Continue'
+  $out = & $Shell -NoProfile -ExecutionPolicy Bypass -File $Script start -Name u1 -Root $unc -Command 'echo x' 2>&1
+  $code = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  Check 'UNC root -> code 2' ($code -eq 2) ($out -join ' ')
+
+  # 31. A command refused for a long line leaves the old job alone.
+  Invoke-LT @('start', '-Name', 'keep', '-Command', 'echo first') | Out-Null
+  Wait-LT 'keep' | Out-Null
+  $r = Invoke-LT @('start', '-Name', 'keep', '-Replace', '-Command', ('echo ' + ('x' * 8100)))
+  $s = Invoke-LT @('status', '-Name', 'keep')
+  $aside = @(Get-ChildItem -LiteralPath $Root -Directory | Where-Object { $_.Name -like 'keep~*' }).Count
+  Check 'long line refused before touching the old job' ($r.code -eq 2 -and $s.code -eq 0 -and $aside -eq 0) "$($r.code) $($s.out) aside=$aside"
+  $r = Invoke-LT @('start', '-Name', 'fresh', '-Command', ('echo ' + ('x' * 8100)))
+  Check '... and creates no folder for a new name' ($r.code -eq 2 -and -not (Test-Path -LiteralPath (Join-Path $Root 'fresh'))) $r.out
+
+  # 32. A dead job whose PID now belongs to another job's wrapper is not "running".
+  Invoke-LT @('start', '-Name', 'jobA', '-Command', 'echo a') | Out-Null
+  Wait-LT 'jobA' | Out-Null
+  Invoke-LT @('start', '-Name', 'jobB', '-Command', 'ping -n 15 127.0.0.1 >nul') | Out-Null
+  $b = Get-Content -Raw (Join-Path $Root 'jobB\job.json') | ConvertFrom-Json
+  $af = Join-Path $Root 'jobA\job.json'
+  $a = Get-Content -Raw $af | ConvertFrom-Json
+  $a.pid = $b.pid
+  $a.processStartTicks = [long]$b.processStartTicks - [TimeSpan]::FromSeconds(2).Ticks
+  [IO.File]::WriteAllText($af, ($a | ConvertTo-Json))
+  Remove-Item -LiteralPath (Join-Path $Root 'jobA\done.txt')
+  $s = Invoke-LT @('status', '-Name', 'jobA')
+  Check "another job's command is not taken for this job's orphan" ($s.code -eq 3 -and $s.out -match 'died') $s.out
+  & taskkill.exe /PID $b.pid /T /F | Out-Null
 }
 finally {
   Write-Output ''

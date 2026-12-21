@@ -1,0 +1,24 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tests (real hidden processes, no network)
+        shell: ${{ matrix.shell }}
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
+          exit $LASTEXITCODE

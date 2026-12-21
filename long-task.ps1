@@ -51,8 +51,8 @@ Set-StrictMode -Version 2
 
 $Action = $null; $Name = $null; $Command = $null; $WorkDir = $null; $Root = $null
 $PollSeconds = '30'; $TimeoutMinutes = '0'; $Replace = $false; $Json = $false
-$argList = @($args | ForEach-Object { "$_" })
-if ($argList -contains '-Json' -or $argList -contains '-json') { $Json = $true }
+# Before parsing, only to decide whether an error message should be JSON.
+foreach ($a in $args) { if ("$a" -match '^-(?i:json)(:.*)?\z') { $Json = $true } }
 
 function Fail([string]$Message) {
   [Console]::Error.WriteLine("long-task: $Message")
@@ -62,6 +62,10 @@ function Fail([string]$Message) {
   }
   exit 2
 }
+
+# An array passed in-process would be joined into one string; refuse it.
+foreach ($a in $args) { if ($a -is [array]) { Fail "each argument must be a single value, not a list ('$($a -join ', ')')" } }
+$argList = @($args | ForEach-Object { "$_" })
 
 $valueOptions = @('name', 'command', 'workdir', 'root', 'pollseconds', 'timeoutminutes')
 $switchOptions = @('replace', 'json')
@@ -410,6 +414,11 @@ switch ($Action) {
       if ($lock) { $lock.Dispose() }
     }
 
+    if ($Json) {
+      $o = [ordered]@{ name = $Name; state = 'started'; exit = $null; detail = "pid $($job.pid)"; dir = $JobDir }
+      Write-Output ((New-Object psobject -Property $o) | ConvertTo-Json -Compress)
+      exit 0
+    }
     Write-Output "long-task ${Name}: started, pid $($job.pid)"
     Write-Output "  folder: $JobDir"
     Write-Output "  check:  long-task.ps1 status -Name $Name    wait: long-task.ps1 wait -Name $Name"

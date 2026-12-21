@@ -67,7 +67,7 @@ A watcher that only waits for `done.txt` would wait forever on a job that died. 
 | 6 | no job of that name |
 | 2 | bad arguments (unknown, repeated, misspelled or missing a value), or `start` refused or failed |
 
-On a failure or a dead job, the last five lines of `output.log` are printed under the status line, in the same write. `-Json` prints only one JSON line.
+On a failure or a dead job, the last five lines of `output.log` are printed under the status line, in the same write. `-Json` prints only one JSON line (also for `start`, with `"state":"started"`, and for an argument error, with `"state":"error"`).
 
 ### Starting again
 
@@ -82,7 +82,7 @@ The command is written into `command.cmd` as it is, so it is **cmd syntax**: `&`
 .\long-task.ps1 start -Name train -Command 'python -u train.py --epochs 40'
 ```
 
-The exit code is the one the command ends with; `exit /b 3` and `exit 3` both give 3. A line may be at most 8000 characters (cmd silently cuts lines over 8191, which would change the command; `start` refuses those). Because input comes from `NUL`, `timeout /t 30` fails at once with "Input redirection is not supported"; wait with `ping -n 31 127.0.0.1 >nul` instead, and do not run anything that asks a question. `%1` inside the command is an internal job token; the command takes no arguments of its own. Shells started by Claude Code set `NoDefaultCurrentDirectoryInExePath`, which the job inherits, so call a script in the work folder as `.\build.cmd`, not `build.cmd`.
+The exit code is the one the command ends with; `exit /b 3` and `exit 3` both give 3. A line may be at most 8000 characters (cmd silently cuts lines over 8191, which would change the command; `start` refuses those). Because input comes from `NUL`, `timeout /t 30` fails at once with "Input redirection is not supported"; wait with `ping -n 31 127.0.0.1 >nul` instead, and do not run anything that asks a question. `%1` (and so `%*`) inside the command is an internal job token; the command takes no arguments of its own, so do not pass `%*` on to a program. Shells started by Claude Code set `NoDefaultCurrentDirectoryInExePath`, which the job inherits, so call a script in the work folder as `.\build.cmd`, not `build.cmd`.
 
 If `start` itself is killed in the middle (within a second or so), the job may be left half-started; `status` then says what it found, and a wrapper that never got going can be stopped with `taskkill /PID <pid> /T /F` and started again with `-Replace`. The job's cmd writes all its output to `output.log`, so do not write to that file from the command (cmd will say the file is in use). Non-ASCII text in the command, the output and the folder paths works (the wrapper switches the console to UTF-8).
 
@@ -148,7 +148,7 @@ Two things that are easy to miss:
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
 ```
 
-76 tests, most of them with real hidden processes: success, failure codes, a killed job, `exit` without `/b`, a reused process id and a garbled `done.txt` (both simulated with hand-written files), refusing a running name, `-Replace` keeping the old folder, `)`, `&`, `%%`, multi-line commands, Czech characters in the output and in the folder path, the work folder, the time limit and a job that outlives its killed launcher. They also cover what a blind review of the first version broke: a command that sets `ERRORLEVEL`, jumps to a wrapper label, changes the wrapper's variables or forges `done.txt`, a child ending with a Ctrl+C code, device names and trailing dots as job names, four parallel `start -Replace` of one name, a running job whose process id was never recorded, and a relative `-Root`. And what a second round broke: an `ERRORLEVEL` variable in the environment, typos in arguments, `&` and `^` in the root path, a line too long for cmd, a killed wrapper whose command runs on, `status` during repeated `-Replace`, and a lock file that cannot be created. And from a third round: repeated, abbreviated and value-less options, a UNC root, a too-long line under `-Replace` (it must not move the old job), and a dead job whose process id now belongs to another job's wrapper. CI runs them on Windows with Windows PowerShell 5.1 and PowerShell 7. The power settings are not tested in CI; they are only documented.
+78 tests, most of them with real hidden processes: success, failure codes, a killed job, `exit` without `/b`, a reused process id and a garbled `done.txt` (both simulated with hand-written files), refusing a running name, `-Replace` keeping the old folder, `)`, `&`, `%%`, multi-line commands, Czech characters in the output and in the folder path, the work folder, the time limit and a job that outlives its killed launcher. They also cover what a blind review of the first version broke: a command that sets `ERRORLEVEL`, jumps to a wrapper label, changes the wrapper's variables or forges `done.txt`, a child ending with a Ctrl+C code, device names and trailing dots as job names, four parallel `start -Replace` of one name, a running job whose process id was never recorded, and a relative `-Root`. And what a second round broke: an `ERRORLEVEL` variable in the environment, typos in arguments, `&` and `^` in the root path, a line too long for cmd, a killed wrapper whose command runs on, `status` during repeated `-Replace`, and a lock file that cannot be created. And from a third round: repeated, abbreviated and value-less options, a UNC root, a too-long line under `-Replace` (it must not move the old job), and a dead job whose process id now belongs to another job's wrapper. CI runs them on Windows with Windows PowerShell 5.1 and PowerShell 7. The power settings are not tested in CI; they are only documented.
 
 ## License
 
@@ -164,7 +164,7 @@ Dlouhá úloha spuštěná v Claude Code na pozadí na notebooku s Windows vět�
 - **Hlídání:** na pozadí se pouští jen `wait`, ne úloha. Když harness zabije hlídače, úloze se nic nestane a stačí pustit nový `wait`. `wait` vypíše výsledek vždy jednou, i při pádu (stavový řádek a při chybě konec logu), takže Monitor nikdy nemlčí. Monitoru dejte `timeout_ms` 1800000 a `wait` kratší limit.
 - **Spánek:** tabulka `powercfg` výš (víko na nabíječce nic nedělá, na síti nikdy spát, na baterii až po 60 minutách) a u každého řádku příkaz zpět. Před změnou si opište současné hodnoty z `powercfg /query`, ty jsou to pravé „zpět“.
 
-76 testů, většina se skutečnými procesy (zabitá úloha, zabitý jen wrapper, podvržený `done.txt`, souběžné starty, `&` a čeština v cestě; recyklované ID procesu je simulované), CI běží na Windows v PowerShellu 5.1 i 7.
+78 testů, většina se skutečnými procesy (zabitá úloha, zabitý jen wrapper, podvržený `done.txt`, souběžné starty, `&` a čeština v cestě; recyklované ID procesu je simulované), CI běží na Windows v PowerShellu 5.1 i 7.
 
 ---
 

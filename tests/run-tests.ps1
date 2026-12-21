@@ -338,6 +338,17 @@ try {
   $s = Invoke-LT @('status', '-Name', 'jobA')
   Check "another job's command is not taken for this job's orphan" ($s.code -eq 3 -and $s.out -match 'died') $s.out
   & taskkill.exe /PID $b.pid /T /F | Out-Null
+
+  # 33. In-process: a list as a value is refused; start -Json prints JSON.
+  $ErrorActionPreference = 'Continue'
+  $null = & $Script start -Name arr -Root $Root -Command @('echo a', 'echo b') 2>$null
+  $code = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  Check 'array value in-process -> 2' ($code -eq 2) "$code"
+  $r = Invoke-LT @('start', '-Name', 'js', '-Command', 'echo hi', '-Json')
+  $o = $null; try { $o = $r.out | ConvertFrom-Json } catch { }
+  Check 'start -Json prints one JSON line' ($r.code -eq 0 -and $o -and $o.state -eq 'started') $r.out
+  Wait-LT 'js' | Out-Null
 }
 finally {
   Write-Output ''

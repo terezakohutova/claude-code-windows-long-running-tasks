@@ -12,13 +12,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shell: [powershell, pwsh]
+        powershell: [powershell, pwsh]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Tests (real hidden processes, no network)
-        shell: ${{ matrix.shell }}
+      - name: Tests in ${{ matrix.powershell }} (real hidden processes, no network)
+        shell: pwsh
         run: |
-          $PSVersionTable.PSVersion.ToString()
-          & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
+          & ${{ matrix.powershell }} -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+          & ${{ matrix.powershell }} -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
           exit $LASTEXITCODE
